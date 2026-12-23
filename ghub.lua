@@ -1,10 +1,11 @@
--- GHUB: v1 unified Specter controls and saved preferences.
+-- GHUB: v1.1 unified Specter controls and saved preferences.
 if game.GameId~=4127666953 then return end
 if not game:IsLoaded() then game.Loaded:Wait() end
 local hubGlobal=getgenv()
-hubGlobal.__GHUBVersion="v1"
-if hubGlobal.__GibberHubStarting then return end
-hubGlobal.__GibberHubStarting=true
+hubGlobal.__GHUBVersion="v1.1"
+local hubJob=tostring(game.JobId)
+if hubGlobal.__GibberHubStarting==hubJob then return end
+hubGlobal.__GibberHubStarting=hubJob
 local modules={}
 modules[ [=[potassium_suite_settings.lua]=] ] = [=[-- Shared feature schema and validated settings. No game input or rendering.
 local definitions={}
@@ -237,8 +238,8 @@ end
 return {New=newStore,Definitions=definitions}
 ]=]
 modules[ [=[potassium_auto_parry.lua]=] ] = [=[-- Potassium auto parry and adaptive dash for players, NPCs, and bosses.
--- GHUB AP v1
-local AP_VERSION="v1"
+-- GHUB AP v1.1
+local AP_VERSION="v1.1"
 -- Starts enabled; F3 toggles combat input. Re-executing replaces the previous copy.
 if game.GameId ~= 4127666953 then return end
 
@@ -4419,6 +4420,13 @@ local function step()
             end
             trigger, deadline = 0, position + speed * 0.25
         end
+        if attack.Approach and not attack.Dash and attack.EndTrail then
+            -- A moving hitbox can reach us after the preferred marker send phase.
+            -- Keep the cast only through its verified active trail interval;
+            -- approachThreat below still requires an imminent swept collision.
+            trigger, deadline = 0, attack.EndTrail
+            parryTrigger, parryDeadline = trigger, deadline
+        end
         attack.TriggerPosition, attack.LeadSeconds = trigger, lead
         attack.Deadline = deadline
         if position < trigger then
@@ -8388,7 +8396,11 @@ local function newMenuCursor(input,defaultBehavior,cameraHeld)
         end
         self:Step()
     end
-    function cursor:Stop()self:Set(false)end
+    function cursor:Stop(restore)
+        if restore==false then
+            self.Active=false;self.Behavior,self.Icon=nil,nil
+        else self:Set(false)end
+    end
     return cursor
 end
 -- END MENU CURSOR
@@ -8411,6 +8423,7 @@ local settings=factory.New({
 settings:Load()
 global.__PotassiumSuiteSettings=settings
 local suite={Build="specter-suite-v1",Running=true,Settings=settings,Connections={},Controllers={},Errors={}}
+suite.SessionJobId=game.JobId
 suite.Version=global.__GHUBVersion or "v1"
 suite.Build="ghub-"..suite.Version
 suite.Cursor=newMenuCursor(UserInputService,Enum.MouseBehavior.Default,function()
@@ -8586,7 +8599,9 @@ function suite:Stop()
     self.Running=false
     RunService:UnbindFromRenderStep("GIBBER_HUB_MenuCursor")
     if self.CursorModal then self.CursorModal:Destroy();self.CursorModal=nil end
-    self.Cursor:Stop()
+    -- A suite left over from another server must not restore that server's
+    -- mouse lock into the new server's controls.
+    self.Cursor:Stop(self.SessionJobId==game.JobId)
     if settings.Dirty then settings:Save() end
     for _,connection in ipairs(self.Connections) do connection:Disconnect() end
     if self.SettingsRelease then self.SettingsRelease() end
@@ -8629,14 +8644,23 @@ for _,item in ipairs(components) do
         end
     end)
 end
+local queueJob=tostring(game.JobId)
 if type(queue_on_teleport)=="function" and type(isfile)=="function"
-    and (isfile("ghub.lua") or isfile("gibber_hub.lua")) and not global.__PotassiumSpecterSuiteQueued then
+    and (isfile("ghub.lua") or isfile("gibber_hub.lua")) and global.__PotassiumSpecterSuiteQueued~=queueJob then
     local queued=pcall(queue_on_teleport,[[
+        if not game:IsLoaded() then game.Loaded:Wait() end
+        local running=getgenv().__PotassiumSpecterSuite
+        if running and running.Running and running.SessionJobId==game.JobId then return end
         local hubFile=isfile("ghub.lua") and "ghub.lua" or "gibber_hub.lua"
         if isfile(hubFile) then assert(loadstring(readfile(hubFile)))() end
     ]])
-    if queued then global.__PotassiumSpecterSuiteQueued=true end
+    if queued then global.__PotassiumSpecterSuiteQueued=queueJob end
 end
+-- Release this server's input and camera owners before Roblox switches jobs.
+-- Failed teleport attempts keep the current hub running.
+suite.Connections[#suite.Connections+1]=game:GetService("Players").LocalPlayer.OnTeleport:Connect(function(state)
+    if state==Enum.TeleportState.InProgress then suite:Stop() end
+end)
 print("Specter menu key:",settings.Keys.MenuVisible,"· settings save automatically")
 
 end
@@ -8646,5 +8670,5 @@ local guiIdentity=type(setthreadidentity)=="function"
 if guiIdentity then setthreadidentity(8) end
 local hubOk,hubError=xpcall(startHub,debug.traceback)
 if guiIdentity and priorIdentity then setthreadidentity(priorIdentity) end
-hubGlobal.__GibberHubStarting=nil
+if hubGlobal.__GibberHubStarting==hubJob then hubGlobal.__GibberHubStarting=nil end
 if not hubOk then error(hubError) end
