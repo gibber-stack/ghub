@@ -44,6 +44,7 @@ option("TemariRetries","Retry unconfirmed ball parry","Ball mode","Ball defense"
 option("AutoDreamMinigame","Auto Dream escape minigame","Events","Dream event","Left",true)
 option("AutoWeightTraining","Auto weight training","Training","Training stations","Left",true)
 option("AutoGourdTraining","Auto gourd training","Training","Training stations","Left",true)
+option("AutoLimbTraining","Auto limb training","Training","Training stations","Left",true)
 option("TemariContactRadius","Ball contact margin","Ball mode","Ball timing","Right",6,2,12,0.5)
 option("TemariLeadMs","Ball extra lead (ms)","Ball mode","Ball timing","Right",35,0,150,1)
 option("LearningEnabled","Learn timings during fights","Learning","Learning","Left",true)
@@ -80,13 +81,12 @@ option("BdaCooldowns","BDA cooldowns: right panel","Cooldowns","Tracking","Left"
 option("DemonCooldowns","Normal demon moves: left panel","Cooldowns","Tracking","Left",true)
 option("SlayerCooldowns","Slayer cooldown tracker","Cooldowns","Slayer tracking","Right",true)
 option("CooldownDistance","Cooldown tracking distance","Cooldowns","Tracking","Left",500,50,2000,25)
-option("NPCVisitTalk","Briefly visit distant NPCs and return","NPCs","Talk method","Right",true)
 option("MenuVisible","Menu visible","Settings","Interface","Left",true,nil,nil,nil,"F1")
 definitions[#definitions].BindLabel="Show / hide menu key"
 -- Main switches keep editable shortcuts beside their controls.
 local keyFeatures={CombatEnabled=true,AutoDash=true,TemariBall=true,ESPEnabled=true,
     OwnSurgeBar=true,OwnBreathBar=true,CooldownsEnabled=true,MenuVisible=true,
-    AutoWeightTraining=true,AutoGourdTraining=true,AutoDreamMinigame=true,LockOnEnabled=true}
+    AutoWeightTraining=true,AutoGourdTraining=true,AutoLimbTraining=true,AutoDreamMinigame=true,LockOnEnabled=true}
 for _,d in ipairs(definitions) do
     if d.Page=="Dodging" or d.Page=="Cooldowns" then d.Page="Combat" end
     if d.Page=="Ball mode" then d.Page="Events" end
@@ -6489,7 +6489,7 @@ else controller.Enabled=nil;controller:SetEnabled(true)end
 print("Global chat visibility loaded")
 return controller
 ]=]
-modules[ [=[potassium_training.lua]=] ] = [=[-- Weight, gourd and Dream minigame input automation. Native physics and scoring stay in charge.
+modules[ [=[potassium_training.lua]=] ] = [=[-- Weight, gourd, limb and Dream minigame input automation. Native physics and scoring stay in charge.
 if game.GameId~=4127666953 then return end
 -- BEGIN TRAINING CONTROL
 local function finiteTrainingNumber(value)
@@ -6508,6 +6508,7 @@ end
 local function trainingModeEnabled(mode,values)
     return (mode=="Weight" and values.AutoWeightTraining==true)
         or (mode=="Gourd" and values.AutoGourdTraining==true)
+        or (mode=="Limb" and values.AutoLimbTraining==true)
         or (mode=="Dream" and values.AutoDreamMinigame==true)
 end
 local function trainingContextAllowed(mode,values,active,continuous,fishing,visible,alive)
@@ -6567,6 +6568,8 @@ function controller:FindMode(character,now)
     self.ModeCharacter=character;self.NextModeRead=now+0.05
     local mode
     if character:GetAttribute("DreamRealm")==true then mode="Dream"
+    elseif character:FindFirstChild("TrainingInProgress")and character:FindFirstChild("LimbTrainingForceCombat")then
+        mode="Limb"
     else
         local hum=character:FindFirstChildOfClass("Humanoid")
         local animator=hum and hum:FindFirstChildOfClass("Animator")
@@ -6661,8 +6664,10 @@ end
 function controller:SetValues(values)
     local was=self.Values
     if (values.AutoWeightTraining and not was.AutoWeightTraining) or (values.AutoGourdTraining and not was.AutoGourdTraining)
+        or (values.AutoLimbTraining and not was.AutoLimbTraining)
         or (values.AutoDreamMinigame and not was.AutoDreamMinigame)then self.Faulted=false end
-    self.Values={AutoWeightTraining=values.AutoWeightTraining,AutoGourdTraining=values.AutoGourdTraining,AutoDreamMinigame=values.AutoDreamMinigame}
+    self.Values={AutoWeightTraining=values.AutoWeightTraining,AutoGourdTraining=values.AutoGourdTraining,
+        AutoLimbTraining=values.AutoLimbTraining,AutoDreamMinigame=values.AutoDreamMinigame}
     if self.ActiveMode and not trainingModeEnabled(self.ActiveMode,self.Values)then
         if self.Session then self.Session.Interrupted=true end
         self:Release()
@@ -6681,7 +6686,7 @@ function controller:Stop()
 end
 if settings then
     controller.SettingsRelease=settings:Subscribe("auto-minigames",function(values)controller:SetValues(values)end)
-else controller:SetValues({AutoWeightTraining=true,AutoGourdTraining=true,AutoDreamMinigame=true})end
+else controller:SetValues({AutoWeightTraining=true,AutoGourdTraining=true,AutoLimbTraining=true,AutoDreamMinigame=true})end
 controller.Connections[#controller.Connections+1]=player.CharacterRemoving:Connect(function()
     controller:Release();controller.Session=nil;controller.ModeCharacter=nil;controller.CachedMode=nil
 end)
@@ -6691,7 +6696,7 @@ controller.Connections[#controller.Connections+1]=RunService.Heartbeat:Connect(f
     if elapsed>=0.25 then elapsed=0;controller:Refresh()end
 end)
 controller:Refresh()
-print("Auto minigames ready: weight, gourd, and Dream; start the activity normally.")
+print("Auto minigames ready: weight, gourd, limb, and Dream; start the activity normally.")
 ]=]
 modules[ [=[potassium_lock_on.lua]=] ] = [=[-- GHUB camera lock: select once per activation; never replace a lost target.
 if game.GameId~=4127666953 then return end
@@ -6885,391 +6890,6 @@ if inheritedTarget and controller:Eligible(inheritedTarget,false)then
     else controller:SetEnabled(true)end
 end
 print("GHUB lock-on ready; mouse target first, nearest enemy otherwise; target stays fixed until unlocked.")
-]=]
-modules[ [=[potassium_npcs.lua]=] ] = [=[-- GHUB NPC picker. Requests native Talk prompts; the server decides acceptance.
-if game.GameId~=4127666953 then return end
-
--- BEGIN NPC REQUEST CORE
-local function requestTalk(prompt,distance,trigger)
-    local oldDistance,oldSight=prompt.MaxActivationDistance,prompt.RequiresLineOfSight
-    local ok,reason=pcall(function()
-        prompt.MaxActivationDistance=math.max(oldDistance,distance+3)
-        prompt.RequiresLineOfSight=false
-        trigger(prompt)
-    end)
-    -- Restore only the selected prompt, including when dispatch throws.
-    if prompt.Parent then
-        prompt.MaxActivationDistance=oldDistance
-        prompt.RequiresLineOfSight=oldSight
-    end
-    return ok,not ok and tostring(reason) or nil
-end
-local function npcLabels(entries)
-    table.sort(entries,function(a,b)
-        if a.Name~=b.Name then return a.Name<b.Name end
-        return a.Path<b.Path
-    end)
-    local counts,seen={},{}
-    for _,entry in ipairs(entries)do counts[entry.Name]=(counts[entry.Name]or 0)+1 end
-    local labels,byLabel={},{}
-    for _,entry in ipairs(entries)do
-        seen[entry.Name]=(seen[entry.Name]or 0)+1
-        local label=entry.Name..(counts[entry.Name]>1 and (" ["..seen[entry.Name].."]")or "")
-        labels[#labels+1]=label;byLabel[label]=entry;entry.Label=label
-    end
-    return labels,byLabel
-end
-local function dialogueNpcName(attributes)
-    local key=attributes.RaidDialogueId or attributes.DialogueId or attributes.Dialogue
-    if type(key)~="string" or key=="" or attributes.NoTarget==false then return nil end
-    if not (attributes.STATIC_NPC==true or attributes.StaticDisplayNPC==true or attributes.NoTarget==true)then return nil end
-    -- Generic display combatants/bystanders have dialogue too. Keep real named NPCs.
-    if key:match("^Slayer%d+$")or key:match("^Demon%d+$")or key:match("^Civilian%d+$")then return nil end
-    local speaker=attributes.RaidDialogueSpeaker
-    if type(speaker)=="string"and speaker~=""and speaker~="Guard"then return speaker end
-    if key=="SlayerBreathTrainingUpgrade"then return "Breath Training Upgrade"end
-    return key
-end
--- END NPC REQUEST CORE
-
--- BEGIN NPC VISIT CORE
-local function newNpcVisit(io)
-    local visit={Moved=false,Returned=false,Cancelled=false}
-    function visit:Return()
-        if self.Returned then return self.ReturnOK,self.ReturnReason end
-        self.Returned=true
-        if not self.Moved then self.ReturnOK=true;return true end
-        local ok,result=pcall(io.Return)
-        self.ReturnOK=ok and result~=false
-        self.ReturnReason=not ok and tostring(result)or not self.ReturnOK and "Original character unavailable"or nil
-        return self.ReturnOK,self.ReturnReason
-    end
-    function visit:Cancel()
-        self.Cancelled=true
-        return self:Return()
-    end
-    function visit:Run()
-        local ok,result=pcall(function()
-            assert(not self.Cancelled,"Visit cancelled")
-            io.Validate()
-            self.Moved=true
-            io.Move()
-            io.Wait()
-            assert(not self.Cancelled,"Visit cancelled")
-            io.Validate()
-            io.Trigger()
-            local result=io.Await(self)
-            assert(not self.Cancelled,"Visit cancelled")
-            return result
-        end)
-        local returned,reason=self:Return()
-        if not returned then return false,reason end
-        if not ok then return false,tostring(result)end
-        return true,result
-    end
-    return visit
-end
-local function newNpcPins()
-    local pins={Values={}}
-    function pins:Set(object,key,value)
-        if not object then return end
-        local before=object[key]
-        object[key]=value
-        self.Values[#self.Values+1]={Object=object,Key=key,Before=before,Owned=value}
-    end
-    function pins:Restore()
-        for i=#self.Values,1,-1 do
-            local slot=self.Values[i]
-            pcall(function()
-                if slot.Object[slot.Key]==slot.Owned then slot.Object[slot.Key]=slot.Before end
-            end)
-        end
-        table.clear(self.Values)
-    end
-    return pins
-end
--- END NPC VISIT CORE
-
-local Players=game:GetService("Players")
-local ReplicatedStorage=game:GetService("ReplicatedStorage")
-local RunService=game:GetService("RunService")
-local player=Players.LocalPlayer
-local global=getgenv()
-local previous=global.__PotassiumNPCs
-if previous and previous.Stop then previous:Stop()end
-local settings=global.__PotassiumSuiteSettings
-local controller={Running=true,Entries={},Labels={},ByLabel={},Connections={},Status="Select an NPC, then press Talk.",LastRequest=-math.huge}
-global.__PotassiumNPCs=controller
-local function rootOf(character)
-    return character and character:FindFirstChild("HumanoidRootPart")
-end
-local function entryFor(prompt)
-    if not prompt:IsA("ProximityPrompt") or not prompt.Enabled then return end
-    local text=(prompt.ObjectText.." "..prompt.ActionText):lower()
-    if not text:find("talk",1,true) and not text:find("speak",1,true) then return end
-    local live=workspace:FindFirstChild("Live")
-    local character=prompt:FindFirstAncestorOfClass("Model")
-    local hum=character and character:FindFirstChildOfClass("Humanoid")
-    if not live or not character or not character:IsDescendantOf(live)
-        or Players:GetPlayerFromCharacter(character) or not hum or hum.Health<=0 or not rootOf(character)then return end
-    local name=dialogueNpcName(character:GetAttributes())
-    if not name then return end
-    return {Name=name,Path=prompt:GetFullName(),Character=character,Prompt=prompt}
-end
-function controller:Changed()
-    if self.OnChanged then self.OnChanged()end
-end
-function controller:Refresh()
-    local previousPrompt=self.Selected and self.Selected.Prompt
-    local entries={}
-    local live=workspace:FindFirstChild("Live")
-    if live then
-        for _,object in ipairs(live:GetDescendants())do
-            local entry=entryFor(object)
-            if entry then entries[#entries+1]=entry end
-        end
-    end
-    self.Entries=entries;self.Labels,self.ByLabel=npcLabels(entries)
-    self.Selected=nil
-    for _,entry in ipairs(entries)do if entry.Prompt==previousPrompt then self.Selected=entry;break end end
-    self.Status=#entries>0 and (tostring(#entries).." named dialogue NPCs loaded. Select one.")or "No named dialogue NPCs are loaded in this area."
-    if self.OnListChanged then self.OnListChanged()end
-    self:Changed()
-    return self.Labels
-end
-function controller:Select(label)
-    self.Selected=self.ByLabel[label]
-    if self.Selected and not entryFor(self.Selected.Prompt)then self.Selected=nil end
-    local entry=self.Selected
-    local root=rootOf(player.Character)
-    self.Status=entry and (entry.Name..(root and (" · "..math.floor((root.Position-rootOf(entry.Character).Position).Magnitude).." studs")or ""))
-        or "Select an NPC, then press Talk."
-    self:Changed()
-end
-local function dialogueModule()
-    return require(ReplicatedStorage.Assets.Misc.LocalEffectModules.Dialogue)
-end
-function controller:ReleaseRemoteView()
-    if self.RemotePins then self.RemotePins:Restore();self.RemotePins=nil end
-    self.RemoteDialogue=nil;self.RemotePopup=nil;self.RemotePopupCharacter=nil
-    if self.HiddenMenu and settings and not settings.Values.MenuVisible then settings:Set("MenuVisible",true)end
-    self.HiddenMenu=nil
-end
-function controller:PinRemoteView(active,root)
-    if not active or active.Destroyed or not active.Choices or not active.Message or not active.Message.Message
-        or active.Choices.Cancelled then return false end
-    self:ReleaseRemoteView()
-    local pins=newNpcPins()
-    local ok,reason=pcall(function()
-        pins:Set(active.Choices,"CancelDistance",math.huge)
-        pins:Set(active.Choices,"TransparencyDistance",math.huge)
-        pins:Set(active.Choices,"DistancePoint",root)
-        pins:Set(active.Choices.page,"Adornee",root)
-        pins:Set(active.Message.page,"Adornee",root)
-        pins:Set(active.Message.Message,"DistancePoint",root)
-        pins:Set(active.Message.Message,"TransparencyDistance",math.huge)
-    end)
-    if not ok then pins:Restore();return false,tostring(reason)end
-    self.RemotePins,self.RemoteDialogue=pins,active
-    return true
-end
-function controller:VisitTalk(entry,module,character,root)
-    local npcRoot=assert(rootOf(entry.Character),"NPC root unavailable")
-    for _,name in ipairs({"Stun","Disabled","isDashing","PauseCharacter"})do
-        assert(not character:FindFirstChild(name),"Wait until your character is free to move ("..name..").")
-    end
-    local originalPivot=character:GetPivot()
-    local rootToPivot=root.CFrame:ToObjectSpace(originalPivot)
-    local linear,angular=root.AssemblyLinearVelocity,root.AssemblyAngularVelocity
-    local camera=workspace.CurrentCamera
-    local cameraFrame,focus=camera and camera.CFrame,camera and camera.Focus
-    local cameraType=camera and camera.CameraType
-    local offset=root.Position-npcRoot.Position
-    offset=Vector3.new(offset.X,0,offset.Z)
-    local direction=offset.Magnitude>0.01 and offset.Unit or -npcRoot.CFrame.LookVector
-    local near=npcRoot.Position+direction*math.clamp(entry.Prompt.MaxActivationDistance-2,2,4)
-    local destination=CFrame.lookAt(near,Vector3.new(npcRoot.Position.X,near.Y,npcRoot.Position.Z))*rootToPivot
-    local ping=global.__PotassiumAutoParry and global.__PotassiumAutoParry.PingSeconds or 0.1
-    local popup=require(ReplicatedStorage.Modules.UI_Library).loadedUI.DialoguePopup
-    local popupVersion=popup and popup.dialogueVersion
-    local job
-    job=newNpcVisit({
-        Validate=function()
-            assert(self.Running and player.Character==character and root.Parent==character,"Character changed during visit")
-            local hum=character:FindFirstChildOfClass("Humanoid")
-            assert(hum and hum.Health>0,"Character is no longer alive")
-            assert(entry.Prompt.Parent and entryFor(entry.Prompt),"NPC is no longer available")
-        end,
-        Move=function()
-            self.Status="Briefly visiting "..entry.Name.."...";self:Changed()
-            character:PivotTo(destination)
-            root.AssemblyLinearVelocity=Vector3.zero;root.AssemblyAngularVelocity=Vector3.zero
-        end,
-        Wait=function()task.wait(math.clamp(ping*1.5,0.1,0.3))end,
-        Trigger=function()
-            assert((root.Position-npcRoot.Position).Magnitude<=entry.Prompt.MaxActivationDistance,"Visit did not reach the NPC")
-            local ok,reason=requestTalk(entry.Prompt,(root.Position-npcRoot.Position).Magnitude,fireproximityprompt)
-            assert(ok,reason)
-        end,
-        Await=function(state)
-            local untilTime=os.clock()+math.clamp(ping*3+0.2,0.4,1)
-            repeat
-                if state.Cancelled or not self.Running or player.Character~=character then return nil end
-                local active=module.ActiveDialogue
-                if active and not active.Destroyed and active.Character==entry.Character then
-                    if self:PinRemoteView(active,root)then return {Kind="dialogue",Active=active}end
-                end
-                if popup and popup.visible and popup.currentCharacter==entry.Character and popup.dialogueVersion~=popupVersion then
-                    self.RemotePopup,self.RemotePopupCharacter=popup,entry.Character
-                    return {Kind="popup",Active=popup}
-                end
-                RunService.Heartbeat:Wait()
-            until os.clock()>=untilTime
-        end,
-        Return=function()
-            if player.Character~=character or root.Parent~=character then return false end
-            character:PivotTo(originalPivot)
-            root.AssemblyLinearVelocity=linear;root.AssemblyAngularVelocity=angular
-            if camera and workspace.CurrentCamera==camera and camera.CameraType==cameraType then
-                camera.CFrame=cameraFrame;camera.Focus=focus
-            end
-            return true
-        end,
-    })
-    self.VisitJob=job
-    task.delay(1.6,function()
-        if self.VisitJob==job and not job.Returned then job:Cancel()end
-    end)
-    local ok,result=job:Run()
-    if self.VisitJob==job then self.VisitJob=nil end
-    self.LastVisit={Returned=job.ReturnOK==true,Cancelled=job.Cancelled,Distance=(root.Position-originalPivot.Position).Magnitude,
-        Opened=ok and result~=nil,Kind=ok and result and result.Kind}
-    if not ok then self:ReleaseRemoteView();return false,result end
-    if not result then self:ReleaseRemoteView();return false,"No conversation opened during the visit; returned to your starting position."end
-    if settings and settings.Values.MenuVisible then self.HiddenMenu=true;settings:Set("MenuVisible",false)end
-    return true,result
-end
-function controller:Talk()
-    if not self.Running then return false,"NPC picker stopped"end
-    if self.Busy or os.clock()-self.LastRequest<0.75 then return false,"A talk request is already pending"end
-    local entry=self.Selected
-    if not entry or not entry.Prompt.Parent or not entryFor(entry.Prompt)then
-        self.Status="Select an available NPC first.";self:Changed();return false,self.Status
-    end
-    local character=player.Character
-    local hum=character and character:FindFirstChildOfClass("Humanoid")
-    local root=rootOf(character)
-    if not root or not hum or hum.Health<=0 then self.Status="Wait until your character is alive.";self:Changed();return false,self.Status end
-    if type(fireproximityprompt)~="function"then self.Status="Native prompt activation is unavailable.";self:Changed();return false,self.Status end
-    local module=dialogueModule()
-    if module.ActiveDialogue and not module.ActiveDialogue.Destroyed then
-        self.Status="Close the current conversation first.";self:Changed();return false,self.Status
-    end
-    local distance=(root.Position-rootOf(entry.Character).Position).Magnitude
-    self.Busy=true;self.LastRequest=os.clock()
-    if (not settings or settings.Values.NPCVisitTalk~=false)and distance>entry.Prompt.MaxActivationDistance-1 then
-        task.spawn(function()
-            local ran,ok,result=pcall(self.VisitTalk,self,entry,module,character,root)
-            if not self.Running then return end
-            self.Busy=false
-            if not ran then ok,result=false,tostring(ok)end
-            self.Status=ok and ("Returned. Talking to "..entry.Name..".")or tostring(result)
-            self.LastResult={Name=entry.Name,Distance=distance,Opened=ok==true,Visit=self.LastVisit}
-            self:Changed()
-            print("GHUB NPC visit:",entry.Name,self.Status)
-            if ok then
-                task.delay(0.6,function()
-                    if not self.Running then return end
-                    local open=result.Kind=="dialogue"and not result.Active.Destroyed
-                        or result.Kind=="popup"and result.Active.visible
-                    if not open then
-                        self.Status="Returned, but the game closed the conversation.";self:ReleaseRemoteView();self:Changed()
-                    end
-                end)
-            end
-        end)
-        return true
-    end
-    local ok,reason=requestTalk(entry.Prompt,distance,fireproximityprompt)
-    self.Status=ok and ("Requested dialogue with "..entry.Name..".")or ("Talk request failed: "..tostring(reason))
-    self:Changed()
-    if not ok then self.Busy=false;return false,reason end
-    task.delay(1.5,function()
-        if not self.Running then return end
-        self.Busy=false
-        local active=module.ActiveDialogue
-        local opened=active and not active.Destroyed and active.Character==entry.Character
-        self.LastResult={Name=entry.Name,Distance=distance,Opened=opened==true}
-        self.Status=opened and ("Talking to "..entry.Name..".")or "No dialogue opened. The server may require you nearby."
-        self:Changed()
-        print("GHUB NPC talk:",entry.Name,"distance",math.floor(distance),self.Status)
-    end)
-    return true
-end
-function controller:CloseDialogue()
-    if self.VisitJob then self.VisitJob:Cancel()end
-    local module=dialogueModule()
-    local active=module.ActiveDialogue
-    if active and not active.Destroyed then
-        ReplicatedStorage.EVENTS.Dialogue:FireServer({exit=true})
-        active:ExitDialogue()
-    end
-    local popup=self.RemotePopup
-    if popup and popup.visible and popup.currentCharacter==self.RemotePopupCharacter then
-        popup:ResetDialogue();popup:Disappear()
-    end
-    self:ReleaseRemoteView()
-    self.Status="Conversation closed.";self:Changed()
-end
-function controller:Stop()
-    if self.VisitJob then self.VisitJob:Cancel();self.VisitJob=nil end
-    local owned=self.RemoteDialogue
-    if owned and not owned.Destroyed then
-        pcall(function()ReplicatedStorage.EVENTS.Dialogue:FireServer({exit=true});owned:ExitDialogue()end)
-    end
-    self:ReleaseRemoteView()
-    self.Running=false;self.OnChanged=nil;self.OnListChanged=nil
-    for _,connection in ipairs(self.Connections)do connection:Disconnect()end
-    table.clear(self.Connections)
-    if global.__PotassiumNPCs==self then global.__PotassiumNPCs=nil end
-end
-local function queueRefresh()
-    if not controller.Running or controller.RefreshQueued then return end
-    controller.RefreshQueued=true
-    task.delay(0.3,function()
-        controller.RefreshQueued=false
-        if controller.Running then controller:Refresh()end
-    end)
-end
-local function watchLive(live)
-    if controller.WatchedLive==live then return end
-    controller.WatchedLive=live
-    controller.Connections[#controller.Connections+1]=live.DescendantAdded:Connect(function(object)
-        if object:IsA("ProximityPrompt")then queueRefresh()end
-    end)
-    controller.Connections[#controller.Connections+1]=live.DescendantRemoving:Connect(function(object)
-        if object:IsA("ProximityPrompt")then queueRefresh()end
-    end)
-    queueRefresh()
-end
-local live=workspace:FindFirstChild("Live")
-if live then watchLive(live)end
-controller.Connections[#controller.Connections+1]=workspace.ChildAdded:Connect(function(object)
-    if object.Name=="Live"then watchLive(object)end
-end)
-controller.Connections[#controller.Connections+1]=RunService.Heartbeat:Connect(function()
-    if controller.RemoteDialogue and (controller.RemoteDialogue.Destroyed or dialogueModule().ActiveDialogue~=controller.RemoteDialogue)then
-        controller:ReleaseRemoteView()
-    end
-    if controller.RemotePopup and (not controller.RemotePopup.visible
-        or controller.RemotePopup.currentCharacter~=controller.RemotePopupCharacter)then controller:ReleaseRemoteView()end
-end)
-controller.Connections[#controller.Connections+1]=player.CharacterRemoving:Connect(function()
-    if controller.VisitJob then controller.VisitJob:Cancel()end
-    controller:ReleaseRemoteView()
-end)
-controller:Refresh()
-return controller
 ]=]
 modules[ [=[potassium_specter_library_loader.lua]=] ] = [==[local cache=[=[potassium_specter_ui_84405c42c1c452414835463bbc726fb7e7f95915_suite6.lua]=]
 if type(isfile)=="function" and isfile(cache) then
@@ -8382,6 +8002,9 @@ if previous and previous.Stop then
     if not stopped then warn("Previous hub cleanup:",reason) end
 end
 local HttpService=game:GetService("HttpService")
+-- Release the removed NPC browser if an older standalone copy is still active.
+local legacyNPCs=global.__PotassiumNPCs
+if legacyNPCs and legacyNPCs.Stop then pcall(function()legacyNPCs:Stop()end)end
 local UserInputService=game:GetService("UserInputService")
 local RunService=game:GetService("RunService")
 -- BEGIN MENU CURSOR
@@ -8489,9 +8112,6 @@ suite.Connections[#suite.Connections+1]=TeleportService.TeleportInitFailed:Conne
     end
 end)
 local ok,library=pcall(run,"potassium_specter_library_loader.lua")
-local npcOk,npcBrowser=pcall(run,"potassium_npcs.lua")
-if npcOk then suite.NPCBrowser=npcBrowser
-else suite.Errors.NPCs=tostring(npcBrowser);warn("NPC picker failed:",npcBrowser)end
 if not ok then
     suite.Errors.UI=tostring(library)
     warn("Specter UI failed to load; controllers remain active:",library)
@@ -8504,7 +8124,7 @@ else
     local function keyItem(name) return name~="None" and Enum.KeyCode[name] or "None" end
     local syncing=false
     local made,err=pcall(function()
-        for _,name in ipairs({"Combat","Events","Training","Learning","ESP","HUD","NPCs","Settings"}) do
+        for _,name in ipairs({"Combat","Events","Training","Learning","ESP","HUD","Settings"}) do
             pages[name]=window:Page({Name=name})
         end
         sections["Settings:Interface"]=pages.Settings:Section({Name="Interface",Side="Left",Max=12})
@@ -8538,34 +8158,6 @@ else
                     Decimals=d.Step,Value="[value]",Pointer="value:"..id,
                     Callback=function(value) if not syncing then settings:Set(id,value) end end})
             end
-        end
-        if suite.NPCBrowser then
-            local npc=suite.NPCBrowser
-            local chooser=pages.NPCs:Section({Name="NPC conversations",Side="Left",Max=12})
-            local refreshing=false
-            local picker=chooser:Dropdown({Name="Select NPC",Options=npc.Labels,Callback=function(label)
-                if not refreshing then npc:Select(label)end
-            end})
-            suite.NPCPicker=picker
-            npc.OnListChanged=function()
-                refreshing=true
-                picker:Refresh(npc.Labels)
-                picker:Set(npc.Selected and npc.Selected.Label)
-                refreshing=false
-            end
-            chooser:Button({Name="Talk to selected NPC",Callback=function()
-                local sent,reason=npc:Talk()
-                if not sent then warn("GHUB NPC:",reason)end
-            end})
-            chooser:Button({Name="Refresh NPC list",Callback=function()
-                npc:Refresh()
-            end})
-            chooser:Button({Name="Close conversation",Callback=function()npc:CloseDialogue()end})
-            local info=pages.NPCs:Section({Name="Conversation status",Side="Right",Max=12})
-            info:Label({Name="GHUB_NPC_STATUS"})
-            info:Label({Name="Named dialogue / service NPCs only."})
-            info:Label({Name="Updates as NPCs load or leave."})
-            info:Label({Name="The server may require proximity."})
         end
         local profiles=pages.Settings:Section({Name="Saved settings",Side="Right",Max=12})
         profiles:Label({Name="Toggles, sliders and keys save automatically."})
@@ -8608,20 +8200,6 @@ else
         end)
         library:Initialize()
         if library.Gui then
-            if suite.NPCBrowser then
-                for _,object in ipairs(library.Gui:GetDescendants())do
-                    if object:IsA("TextLabel")and object.Text=="GHUB_NPC_STATUS"then
-                        object.Size=UDim2.new(1,-12,0,52);object.TextWrapped=true
-                        object.TextYAlignment=Enum.TextYAlignment.Top
-                        suite.NPCStatus=object
-                        suite.NPCBrowser.OnChanged=function()
-                            if suite.Running and object.Parent then object.Text=suite.NPCBrowser.Status end
-                        end
-                        suite.NPCBrowser:Changed()
-                        break
-                    end
-                end
-            end
             for _,object in ipairs(library.Gui:GetDescendants())do
                 if object:IsA("TextButton") and object.Text=="Rejoin server"then suite.RejoinButton=object;break end
             end
@@ -8651,7 +8229,6 @@ function suite:Stop()
     if settings.Dirty then settings:Save() end
     for _,connection in ipairs(self.Connections) do connection:Disconnect() end
     if self.SettingsRelease then self.SettingsRelease() end
-    if self.NPCBrowser then self.NPCBrowser:Stop()end
     if self.Library and self.Library.Destroy then self.Library:Destroy() end
     for _,component in ipairs(components) do
         local controller=global[component[2]]
