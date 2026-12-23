@@ -1,7 +1,8 @@
--- GHUB: unified Specter controls and saved preferences.
+-- GHUB: v1 unified Specter controls and saved preferences.
 if game.GameId~=4127666953 then return end
 if not game:IsLoaded() then game.Loaded:Wait() end
 local hubGlobal=getgenv()
+hubGlobal.__GHUBVersion="v1"
 if hubGlobal.__GibberHubStarting then return end
 hubGlobal.__GibberHubStarting=true
 local modules={}
@@ -236,6 +237,8 @@ end
 return {New=newStore,Definitions=definitions}
 ]=]
 modules[ [=[potassium_auto_parry.lua]=] ] = [=[-- Potassium auto parry and adaptive dash for players, NPCs, and bosses.
+-- GHUB AP v1
+local AP_VERSION="v1"
 -- Starts enabled; F3 toggles combat input. Re-executing replaces the previous copy.
 if game.GameId ~= 4127666953 then return end
 
@@ -259,7 +262,7 @@ local config = {
     PingSmoothingSeconds = 0.40, -- Diagnostics and jitter only; dispatch uses the latest reading.
     MaxJitterMarginMs = 12,
     TimingCalibrationSamples = 2,
-    MinParryGap = 0.10,       -- Avoid duplicate parries for overlapping swings.
+    MinParryGap = 1/120,      -- Short network-send guard; each actual cast is deduplicated separately.
     LearningEnabled = true,  -- Learn unfamiliar skill animations from clean outcomes.
     LearningDistance = 25,   -- Attribute observed outcomes only within this distance.
     LearningStartDistance = 100, -- Catch lunges that start beyond impact range.
@@ -666,6 +669,140 @@ local function meleeCueRanges(profile,enabled)
     return math.max(config.WatchDistance,reach),reach
 end
 -- END EXTENDED M1 REACH
+-- BEGIN RESPONSE CORE
+-- Proposals are collected first. Only the earliest feasible response commits.
+local function newResponseArbiter()
+    local arbiter={Rows={},Keys=setmetatable({},{__mode="k"}),Sequence=0}
+    function arbiter:Begin(now)
+        for key,row in pairs(self.Rows)do
+            if not row.Persistent or now>row.DeadlineAt then
+                self.Rows[key]=nil
+                if now>row.DeadlineAt and row.OnExpired then pcall(row.OnExpired)end
+            end
+        end
+    end
+    function arbiter:Offer(row)
+        if not row.Key or type(row.Execute)~="function" or type(row.ContactAt)~="number"
+            or row.ContactAt~=row.ContactAt or type(row.DeadlineAt)~="number"
+            or row.DeadlineAt~=row.DeadlineAt then return false end
+        local sequence=self.Keys[row.Key]
+        if not sequence then self.Sequence+=1;sequence=self.Sequence;self.Keys[row.Key]=sequence end
+        row.Sequence=sequence
+        row.Committed=false
+        self.Rows[row.Key]=row
+        return true
+    end
+    function arbiter:Flush(now,onFault)
+        local rows={}
+        for key,row in pairs(self.Rows)do
+            if now<=row.DeadlineAt then rows[#rows+1]=row else self.Rows[key]=nil end
+        end
+        table.sort(rows,function(a,b)
+            if a.ContactAt~=b.ContactAt then return a.ContactAt<b.ContactAt end
+            if a.DeadlineAt~=b.DeadlineAt then return a.DeadlineAt<b.DeadlineAt end
+            return a.Sequence<b.Sequence
+        end)
+        for _,row in ipairs(rows)do
+            local ok,sent=pcall(row.Execute,row)
+            if not ok then
+                self.Rows[row.Key]=nil
+                if onFault then onFault(row,sent)end
+            end
+            if row.Committed or ok and sent==true then
+                self.Rows[row.Key]=nil
+                self.Last={At=now,Source=row.Source,Name=row.Name,ContactAt=row.ContactAt}
+                return row
+            end
+        end
+    end
+    function arbiter:Clear()table.clear(self.Rows)end
+    return arbiter
+end
+
+-- Sample positions as well as native velocity: some movement is CFrame-driven.
+-- Direction and speed are refreshed throughout the cast, with bounded lookahead.
+local function sampleApproachMotion(state,now,position,nativeVelocity)
+    if not state.Position then
+        state.Position,state.At,state.FreshAt=position,now,now
+        state.Velocity=nativeVelocity or Vector3.zero
+        return state.Velocity
+    end
+    local elapsed=now-state.At
+    if elapsed<0 or elapsed>0.25 or (position-state.Position).Magnitude>24 then
+        state.Position,state.At,state.FreshAt=position,now,now
+        state.Velocity,state.Measured=nil,nil
+        state.Discontinuous=true
+        return nil
+    end
+    if elapsed>=1/60 then
+        local delta=position-state.Position
+        if delta.Magnitude>0.03 then
+            local measured=delta/elapsed
+            state.Measured=measured.Magnitude<=240 and measured or nil
+            state.FreshAt=now
+        elseif now-(state.FreshAt or now)>0.08 then state.Measured=nil end
+        state.Position,state.At=position,now
+    end
+    local native=nativeVelocity or Vector3.zero
+    local measured=state.Measured
+    local velocity=native
+    -- Recent observed movement covers non-physical replication. A direction
+    -- change uses the newest native direction immediately instead of smoothing it away.
+    if measured and now-state.FreshAt<=0.08 then
+        if native.Magnitude<5 then velocity=measured
+        elseif measured.Magnitude>1 and native.Unit:Dot(measured.Unit)>=0.5 then
+            velocity=native*0.75+measured*0.25
+        end
+    end
+    if velocity.Magnitude>240 then state.Discontinuous=true;state.Velocity=nil;return nil end
+    state.Discontinuous=false
+    state.Velocity=velocity
+    return velocity
+end
+
+local function missCategory(reason,attempt)
+    if attempt then
+        if attempt.ReadinessUncertain then return "readiness_uncertain" end
+        if attempt.TransportLate then return "late_transport" end
+        if not attempt.OnTime then return "late_dispatch" end
+        if attempt.Position and attempt.TargetPosition and attempt.Speed
+            and attempt.Position<attempt.TargetPosition-attempt.Speed*0.025 then return "early_dispatch" end
+        return "timing_unconfirmed"
+    end
+    reason=tostring(reason or "unknown")
+    if reason=="range" or reason:find("trajectory",1,true)or reason:find("facing",1,true)
+        or reason:find("moving away",1,true)or reason:find("wall",1,true)then return "geometry" end
+    if reason:find("gap",1,true)or reason:find("unavailable",1,true)
+        or reason:find("sheathed",1,true)or reason:find("unready",1,true)then return "readiness" end
+    if reason=="late" or reason=="no track" or reason=="late cue" then return "late_detection" end
+    return "unresolved"
+end
+
+local function classifyDamageAttempt(attempt,hitPosition)
+    if not attempt or attempt.Diagnosed then return nil end
+    attempt.Diagnosed=true
+    if not attempt.ReadinessUncertain and not attempt.Approach and not attempt.Projectile
+        and type(hitPosition)=="number" and type(attempt.Position)=="number"
+        and type(attempt.Speed)=="number" and attempt.Speed>0 then
+        local elapsed=(hitPosition-attempt.Position)/attempt.Speed
+        local outbound=(attempt.Ping or 0)*0.5+(attempt.Jitter or 0)
+        attempt.TransportLate=elapsed>=0 and elapsed<outbound+0.015
+    end
+    return missCategory(nil,attempt)
+end
+
+local function applyTimingFailureEvidence(entry,category,attempt)
+    if category~="late_transport" or not attempt.OnTime or attempt.ReadinessUncertain
+        or attempt.Approach or attempt.Projectile then entry.LateFailureStreak=0;return false end
+    entry.LateFailureStreak=(entry.LateFailureStreak or 0)+1
+    if entry.LateFailureStreak<3 then return false end
+    entry.LateFailureStreak=0
+    local old=entry.TimingMissBias or 0
+    entry.TimingMissBias=math.min(0.035,old+0.005)
+    return entry.TimingMissBias~=old
+end
+-- END RESPONSE CORE
+
 -- END LATENCY CORE
 
 local global = getgenv()
@@ -821,6 +958,9 @@ local controller = {
     Stats = { mappedSkills = 0, mappedAttackAnimations = 0, mappedGuns = 0, mappedDashMoves = 0, learningSamples = 0, learnedReady = 0, learnedDash = 0, learnedCues = 0, learnedConfirmed = 0, learningRejected = 0, dashRequests = 0, dashStarts = 0, wouldDash = 0, cues = 0, componentCues = 0, gunCues = 0, blockSends = 0, componentBlockSends = 0, gunBlockSends = 0, confirmedParries = 0, confirmedAfterSend = 0, confirmedGunParries = 0, wouldParry = 0, cancelled = 0, skipped = {} },
     LastAttempt = nil,
 }
+controller.Version=AP_VERSION
+controller.ResponseArbiter=newResponseArbiter()
+controller.ResponseDiagnostics={Counts={},Recent={}}
 global.__PotassiumAutoParry = controller
 controller.Stats.timingCalibrations = 0
 controller.Stats.npcTempoSamples = 0
@@ -878,6 +1018,7 @@ controller.MovementHelpersReady, controller.MovementError = prepareMovementHelpe
 if not controller.MovementHelpersReady then warn("Auto dash paused:", controller.MovementError) end
 
 function controller:Stop()
+    if self.ResponseArbiter then self.ResponseArbiter:Clear()end
     self.Running = false
     if self.SettingsRelease then self.SettingsRelease() end
     if self.FinishOrbit then self:FinishOrbit("controller stopped", false) end
@@ -1217,6 +1358,19 @@ local function timingDiagnostic(kind, attack, fields)
 end
 
 -- BEGIN LEARNING REJECTION DIAGNOSTICS
+function controller:NoteResponseMiss(attack,reason,attempt,kind)
+    local diagnostics=self.ResponseDiagnostics
+    local category=missCategory(reason,attempt)
+    diagnostics.Counts[category]=(diagnostics.Counts[category] or 0)+1
+    local row={At=os.clock(),Kind=kind or "expired cue",Category=category,Reason=reason,
+        Name=attack and attack.Name or attempt and attempt.MoveName,
+        Id=attack and attack.Id,Enemy=attack and attack.Character and attack.Character.Name or attempt and attempt.Enemy}
+    diagnostics.Recent[#diagnostics.Recent+1]=row
+    if #diagnostics.Recent>64 then table.remove(diagnostics.Recent,1)end
+    timingDiagnostic("response diagnosis",attack,table.clone(row))
+    return category
+end
+
 local function recordLearningRejection(reason,info,position)
     local diagnostics=controller.LearningRejections
     diagnostics.Counts[reason]=math.min((diagnostics.Counts[reason] or 0)+1,1000000000)
@@ -1359,6 +1513,7 @@ function controller:SaveLearning()
             failures = entry.Failures,
             timing = entry.Timing,
             npc_tempo = entry.NpcTempo,
+            timing_miss_bias = entry.TimingMissBias,
             disabled = entry.Disabled,
             mode = entry.Mode,
         }
@@ -1444,6 +1599,7 @@ if config.LearningEnabled and type(readfile) == "function"
                         if raw.mode == "dash" then
                             entry.Mode = "dash"
                         end
+                        if finite(raw.timing_miss_bias,0,0.035)then entry.TimingMissBias=raw.timing_miss_bias end
                         local timing = raw.timing
                         local tempo=raw.npc_tempo
                         if entry.Group=="NPCAnimPacks" and entry.Name:match("^Swing %d+$")
@@ -1671,6 +1827,7 @@ local function watchLocalParries(character)
                         local timing = confirmedTiming(learned.Timing, attempt)
                         if timing then
                             learned.Timing = timing
+                            learned.TimingMissBias=nil;learned.LateFailureStreak=nil
                             controller.Stats.timingCalibrations += 1
                         end
                     end
@@ -2134,11 +2291,67 @@ local function canParry()
     if config.ParryWhileSheathed~=true and (not combat or combat:GetAttribute("ToolEquipped") ~= true) then
         return nil, "weapon sheathed"
     end
+    if controller.NativeCanAct then
+        local ok,allowed=pcall(controller.NativeCanAct)
+        if ok and allowed==false then return nil,"native combat unavailable" end
+    end
     -- Native PlayerControls.Block checks CanAct (an alive character), not
     -- Stun/Disabled tags. Let the server decide whether this input succeeds.
     return root
 end
 -- END PARRY READINESS
+
+-- Reuse the game's actual readiness method. A missing client-side cooldown
+-- is unknown, not an invented fixed lockout after an M1 or dash.
+do
+    local nativeControls,lastProbe=nil,-math.huge
+    controller.NativeCanAct=function()
+        local now=os.clock()
+        if not nativeControls and now-lastProbe>=0.5 then
+            lastProbe=now
+            local folder=ReplicatedStorage.Assets.Misc:FindFirstChild("PlayerScriptsAutoLoad")
+            local module=folder and folder:FindFirstChild("PlayerControls")
+            if module then
+                local ok,value=pcall(require,module)
+                if ok and type(value)=="table"then nativeControls=value end
+            end
+        end
+        if nativeControls and nativeControls.player==localPlayer
+            and nativeControls.character==localPlayer.Character and type(nativeControls.CanAct)=="function" then
+            return nativeControls:CanAct()
+        end
+        return nil
+    end
+    local sharedFunctions
+    controller.IsManualParryInput=function(input)
+        if not sharedFunctions then
+            local module=ReplicatedStorage:FindFirstChild("SharedFunctions")
+            if module then
+                local ok,value=pcall(require,module)
+                if ok and type(value)=="table"then sharedFunctions=value end
+            end
+        end
+        local shared=sharedFunctions
+        if shared and type(shared.GetSetting)=="function" and type(shared.HotkeyHandler)=="table"
+            and type(shared.HotkeyHandler.Matches)=="function"then
+            local ok,value=pcall(function()
+                return shared.HotkeyHandler.Matches(input,shared.GetSetting(localPlayer,"Block/Parry"))
+            end)
+            if ok and type(value)=="boolean"then return value end
+        end
+        return input.KeyCode==Enum.KeyCode.F or input.KeyCode==Enum.KeyCode.ButtonL1
+    end
+    controller.CaptureReadiness=function()
+        local character=localPlayer.Character
+        local snapshot={}
+        if not character then return snapshot end
+        for _,name in ipairs({"Stun","NoStun","Disabled","PauseCharacter","isDashing","Blocking","MoveParry","MinorMoveParry"})do
+            snapshot[name]=character:FindFirstChild(name)~=nil
+        end
+        snapshot.Uncertain=(snapshot.Stun and not snapshot.NoStun)or snapshot.Disabled or snapshot.PauseCharacter
+        return snapshot
+    end
+end
 
 -- BEGIN ORBIT DASH
 local function flatUnit(vector, fallback)
@@ -2502,21 +2715,39 @@ triggerFleshSlamRetreat = function(character, cue)
     -- second notification only inside the existing native dispatch gap.
     if last and now-last<config.MinDashGap then return true end
     if now-controller.LastDash<config.MinDashGap then return false end
-    if config.DryRun then
-        controller.FleshSlamRetreats[character]=now
-        controller.Stats.wouldDash+=1
+    local attack={Character=character,Root=root,Name="Flesh Slam",Retreat=true,StartTrail=0,FirstSeen=now}
+    local result={At=now,Enemy=character.Name,Cue=cue,Requested=false}
+    controller.LastFleshSlamCue=result
+    local function respond(proposal)
+        local at=os.clock()
+        if not controller.Running or not controller.Enabled or localPlayer.Character~=mine
+            or at-now>0.25 or not root.Parent then return false end
+        local fresh=mine:FindFirstChild("HumanoidRootPart")
+        local hum=mine:FindFirstChildOfClass("Humanoid")
+        if not fresh or not hum or hum.Health<=0
+            or (fresh.Position-root.Position).Magnitude>config.LearningDistance then return false end
+        if at-controller.LastDash<config.MinDashGap then return false end
+        if config.DryRun then
+            controller.Stats.wouldDash+=1;controller.LastDash=at;result.Requested=true;return true
+        end
+        local ok,dashed,reason=pcall(dashAway,attack,fresh)
+        if not ok then pauseAutomaticDash(dashed);reason="automatic dash fault";dashed=false end
+        if dashed and proposal then proposal.Committed=true end
+        result.Requested=dashed==true;result.Reason=reason
+        if not dashed then return false end
+        controller.FleshSlamRetreats[character]=at
+        controller.Stats.fleshSlamImmediateRequests+=1
+        timingDiagnostic("Flesh Slam immediate retreat",attack,{Cue=cue,Distance=distance})
         return true
     end
-    local attack={Character=character,Root=root,Name="Flesh Slam",Retreat=true,StartTrail=0,FirstSeen=now}
-    local ok,dashed,reason=pcall(dashAway,attack,myRoot)
-    if not ok then pauseAutomaticDash(dashed);reason="automatic dash fault";dashed=false end
-    controller.LastFleshSlamCue={At=now,Enemy=character.Name,Cue=cue,Requested=dashed==true,Reason=reason}
-    if not dashed then return false end
-    controller.FleshSlamRetreats[character]=now
-    controller.Stats.fleshSlamImmediateRequests+=1
-    timingDiagnostic("Flesh Slam immediate retreat",attack,{Cue=cue,Distance=distance})
-    print("Auto retreat IMMEDIATE Flesh Slam from",character.Name,"cue",cue)
-    return true
+    if controller.ResponseArbiter then
+        controller.FleshSlamRetreats[character]=now
+        result.Queued=true
+        controller.ResponseArbiter:Offer({Key=attack,Source="Flesh Slam cue",Name=attack.Name,
+            Persistent=true,ContactAt=now,DeadlineAt=now+0.25,Execute=respond})
+        return true
+    end
+    return respond()
 end
 -- END FLESH SLAM IMMEDIATE
 
@@ -2545,9 +2776,7 @@ local function predictiveDodgeReason(now, position, speed, parryDeadline, attack
             return state
         end
     end
-    local wait = math.max(0, controller.LastParry + config.MinParryGap - now)
-    local remaining = attack.TimeToParryDeadline or (parryDeadline - position) / speed
-    if wait > 0 and wait > remaining then return "parry send gap" end
+    -- The script's send guard is not a game cooldown and must not spend a dash.
     return nil
 end
 -- END PREDICTIVE DODGE
@@ -2587,8 +2816,10 @@ end
 local function approachThreat(attack, myRoot, position, speed, reach)
     local root=attack.Root
     local offset=myRoot.Position-root.Position
-    local velocity=(myRoot.AssemblyLinearVelocity or Vector3.zero)
-        -(root.AssemblyLinearVelocity or Vector3.zero)
+    local motion=attack.MotionState
+    if motion and motion.Discontinuous then return false,"unstable approach motion" end
+    local enemyVelocity=motion and motion.Velocity or root.AssemblyLinearVelocity or Vector3.zero
+    local velocity=(myRoot.AssemblyLinearVelocity or Vector3.zero)-enemyVelocity
     local horizon=math.min(attack.LeadSeconds or 0,config.ApproachPredictionMax or 0.25)
     local first=math.max(0,(attack.StartTrail-position)/speed)
     local last=math.min(horizon,((attack.EndTrail or attack.StartTrail)-position)/speed)
@@ -2734,14 +2965,30 @@ local function confirmedFeint(character, elapsed)
     if controller.AutoDashEnabled==false then result.Reason="automatic dash paused";return true end
     if now-controller.LastDash<config.MinDashGap then result.Reason="dash send gap";return true end
     local attack={Character=character,Root=root,Name="Feint",FirstSeen=now,FixedSide="Left"}
-    if config.DryRun then
-        controller.Stats.wouldDash+=1;result.Reason="dry run";return true
+    local mine=localPlayer.Character
+    local function respond(proposal)
+        local at=os.clock()
+        if not controller.Running or not controller.Enabled or localPlayer.Character~=mine
+            or at-now>0.25 or not root.Parent then return false end
+        local fresh=canParry()
+        if not fresh or (fresh.Position-root.Position).Magnitude>config.ParryDistance then return false end
+        if controller.AutoDashEnabled==false or at-controller.LastDash<config.MinDashGap then return false end
+        if config.DryRun then
+            controller.LastDash=at;controller.Stats.wouldDash+=1;result.Reason="dry run";return true
+        end
+        local ok,dashed,dashReason=pcall(dashAway,attack,fresh)
+        if not ok then pauseAutomaticDash(dashed);dashed=false;dashReason="automatic dash fault"end
+        if dashed and proposal then proposal.Committed=true end
+        result.Requested=dashed==true;result.Reason=dashReason
+        if dashed then controller.Stats.feintDodgeRequests=(controller.Stats.feintDodgeRequests or 0)+1 end
+        timingDiagnostic("confirmed feint response",attack,{Requested=result.Requested,Reason=dashReason,Distance=distance})
+        return dashed==true
     end
-    local ok,dashed,dashReason=pcall(dashAway,attack,myRoot)
-    if not ok then pauseAutomaticDash(dashed);dashed=false;dashReason="automatic dash fault" end
-    result.Requested=dashed==true;result.Reason=dashReason
-    if dashed then controller.Stats.feintDodgeRequests=(controller.Stats.feintDodgeRequests or 0)+1 end
-    timingDiagnostic("confirmed feint response",attack,{Requested=result.Requested,Reason=dashReason,Distance=distance})
+    if controller.ResponseArbiter then
+        result.Queued=true
+        controller.ResponseArbiter:Offer({Key=attack,Source="confirmed feint",Name=attack.Name,
+            Persistent=true,ContactAt=now,DeadlineAt=now+0.25,Execute=respond})
+    else respond()end
     return true
 end
 
@@ -2773,6 +3020,7 @@ end
 -- END CONFIRMED FEINT RESPONSE
 
 local function skip(attack, reason)
+    if controller.NoteResponseMiss then controller:NoteResponseMiss(attack,reason,nil,"expired cue")end
     local skipped = controller.Stats.skipped
     skipped[reason] = (skipped[reason] or 0) + 1
     local myCharacter = localPlayer.Character
@@ -2793,6 +3041,7 @@ local function recordAttempt(attack, distance, position)
     local attempts = controller.Attempts
     local now = os.clock()
     local speed = attack.Track.Speed
+    local readiness=controller.CaptureReadiness and controller.CaptureReadiness()or nil
     local onTime=position-attack.TriggerPosition<=speed*0.025
     if attack.Approach then
         local margin=math.clamp(controller.PingJitterSeconds or 0,0,config.MaxJitterMarginMs/1000)
@@ -2810,6 +3059,9 @@ local function recordAttempt(attack, distance, position)
         EnemyCharacter = attack.Character,
         Impact = attack.StartTrail,
         Approach = attack.Approach == true,
+        ReadinessUncertain = readiness and readiness.Uncertain or false,
+        LeadSeconds = attack.LeadSeconds,
+        Readiness = readiness,
         Speed = speed,
         TimingSpeed = attack.TimingSpeed,
         Ping = controller.PingSeconds,
@@ -3112,7 +3364,8 @@ observeUnknown = function(kind)
     if kind == "hit" then
         if mapped then
             if not lastRelatedAttempt
-                or math.abs(position - mapped.StartTrail) > 0.22 then
+                or math.abs(position-(lastRelatedAttempt.Impact or mapped.StartTrail or position))>0.22
+                    and not lastRelatedAttempt.Approach then
                 recordLearningRejection("hit outside verified attempt window",candidate,position)
                 return
             end
@@ -3175,7 +3428,19 @@ observeUnknown = function(kind)
         entry.Mode = "parry"
         controller.LearningDirty = true
     end
+    if kind=="hit" and lastRelatedAttempt and not lastRelatedAttempt.Confirmed then
+        local category=classifyDamageAttempt(lastRelatedAttempt,position)
+        if category and controller.NoteResponseMiss then
+            controller:NoteResponseMiss({Name=candidate.Name,Id=candidate.Id,Character=nearby},
+                category,lastRelatedAttempt,"damage after attempt")
+            if applyTimingFailureEvidence(entry,category,lastRelatedAttempt)then
+                controller.LearningDirty=true
+                timingDiagnostic("bounded timing correction",nil,{Id=candidate.Key,ExtraMs=entry.TimingMissBias*1000})
+            end
+        end
+    end
     if kind == "hit" and lastRelatedAttempt and lastRelatedAttempt.OnTime
+        and not lastRelatedAttempt.ReadinessUncertain
         and not lastRelatedAttempt.FailureCounted
         and not lastRelatedAttempt.Confirmed then
         lastRelatedAttempt.FailureCounted = true
@@ -3722,21 +3987,26 @@ do
             if workspace:Raycast(position,destination-position,threatRay) then continue end
             candidates[#candidates+1]={Shot=shot,Position=position,Contact=contact,Lead=lead}
         end
-        if #candidates==0 or now-controller.LastParry<config.MinParryGap or not canParry() then return end
+        if #candidates==0 then return end
         table.sort(candidates,function(a,b) return a.Contact<b.Contact end)
         local candidate=candidates[1]
         local shot,position,contact,lead=candidate.Shot,candidate.Position,candidate.Contact,candidate.Lead
         local cast=shot.Cast
+        local function respond(proposal)
+            if not controller.Running or not controller.Enabled or shot.Sent
+                or localPlayer.Character~=mine or not permitted(cast) then return false end
+            if now-controller.LastParry<config.MinParryGap or not canParry() then return false end
         if config.DryRun then
             shot.Sent=true;controller.LastParry=now;controller.Stats.wouldParry+=1
             if shot.Part then sentParts[shot.Part]=true end
-            return
+            return true
         end
         local ok,err=pcall(function() blockRemote:FireServer() end)
         if not ok then
-            shot.NextSend=now+0.1;controller.LastRangedError=tostring(err)
+            shot.NextSend=now+0.025;controller.LastRangedError=tostring(err)
             return
         end
+        if proposal then proposal.Committed=true end
         shot.Sent=true;controller.LastParry=now
         if shot.Part then sentParts[shot.Part]=true end
         controller.Stats.blockSends+=1;controller.Stats.rangedBlockSends+=1
@@ -3752,6 +4022,12 @@ do
             ProjectileDistance=(position-myRoot.Position).Magnitude,
             AttackerDistance=cast.Root and (cast.Root.Position-myRoot.Position).Magnitude})
         if config.AnnounceTracking then print("Auto parry PROJECTILE",shot.Name,"approaching from",cast.Character.Name) end
+        return true
+        end
+        if controller.ResponseArbiter then
+            controller.ResponseArbiter:Offer({Key=shot,Source="projectile",Name=shot.Name,
+                ContactAt=now+contact,DeadlineAt=now+math.max(0,contact),Execute=respond})
+        else respond()end
     end
     local function onEffect(name,payload)
         local ok,err=pcall(acceptEffect,name,payload)
@@ -3896,6 +4172,7 @@ local function step()
     end
     if controller.AlwaysOn then controller.Enabled = true end
     local now = os.clock()
+    if controller.ResponseArbiter then controller.ResponseArbiter:Begin(now)end
     readPing()
     if controller.LearningDirty and now - controller.LastLearningSave >= 10 then
         if not controller.LearningSaveQueued then
@@ -3907,6 +4184,7 @@ local function step()
         end
     end
     if config.TemariBall ~= nil and workspace:GetAttribute("ActiveBladeBall") == true then
+        if controller.ResponseArbiter then controller.ResponseArbiter:Clear()end
         table.clear(controller.Pending)
         if controller.ClearRanged then controller.ClearRanged() end
         if controller.ActiveDash then controller:FinishOrbit("Temari ball mode", false) end
@@ -3972,14 +4250,21 @@ local function step()
             warn("Ranged projectile handler paused; melee remains active:",err)
         end
     end
-    if spectating then
+    if spectating or not controller.Enabled then
+        if controller.ResponseArbiter then controller.ResponseArbiter:Clear()end
         if controller.FinishOrbit then controller:FinishOrbit("spectating", false) end
         table.clear(controller.Pending)
         return
     end
-    if not next(controller.Pending) then
-        return
+    local function flushResponses()
+        if controller.ResponseArbiter then
+            controller.ResponseArbiter:Flush(now,function(row,err)
+                controller.Stats.responseErrors=(controller.Stats.responseErrors or 0)+1
+                timingDiagnostic("response callback failed",nil,{Source=row.Source,Reason=tostring(err)})
+            end)
+        end
     end
+    if not next(controller.Pending) then flushResponses();return end
 
     local myCharacter = localPlayer.Character
     local myRoot = myCharacter and myCharacter:FindFirstChild("HumanoidRootPart")
@@ -4007,6 +4292,10 @@ local function step()
             continue
         end
 
+        if attack.Approach then
+            attack.MotionState=attack.MotionState or {}
+            sampleApproachMotion(attack.MotionState,now,root.Position,root.AssemblyLinearVelocity)
+        end
         local track = attack.Track
         if not track then
             track = findTrack(attack)
@@ -4081,6 +4370,9 @@ local function step()
             local shift=npcTempo and npcPhaseDuration(npcTempo,calibration.Anchor,attack.StartTrail)
                 or (attack.StartTrail-calibration.Anchor)/speed
             extra = math.clamp(calibration.Extra + shift, -0.06, 0.10)
+        end
+        if not attack.Approach and not attack.Dash and learned then
+            extra=math.clamp(extra+(learned.TimingMissBias or 0),-0.06,0.10)
         end
         local trigger, deadline, lead = getTimingWindow(attack.StartTrail, speed,
             controller.PingSeconds, controller.PingJitterSeconds, extra, attack.EndTrail)
@@ -4184,99 +4476,74 @@ local function step()
                 continue
             end
         end
-        if attack.Dash or (predictiveReason and position >= dodgeTrigger and position <= dodgeDeadline) then
-            local dashFailure
-            if controller.AutoDashEnabled == false then
-                dashFailure = "automatic dash paused"
-            elseif now - controller.LastDash < config.MinDashGap then
-                dashFailure = "dash overlap"
-            elseif config.DryRun then
-                controller.Pending[binding] = nil
-                controller.HandledCasts[track] = castToken
-                controller.Stats.wouldDash += 1
-                log("would dash", character.Name, attack.Name, "distance", distance)
-                continue
-            else
-                local responseAttack=attack
-                if predictiveReason=="temporary retreat after 3 unresolved attacks" then
-                    responseAttack=table.clone(attack)
-                    responseAttack.Retreat=true
-                    responseAttack.SideDodge=false
-                end
-                local ok, dashed, dashReason = pcall(dashAway, responseAttack, myRoot)
-                if not ok then
-                    pauseAutomaticDash(dashed)
-                    dashFailure = "automatic dash fault"
-                elseif dashed then
-                    controller.Pending[binding] = nil
-                    controller.HandledCasts[track] = castToken
-                    if attack.Retreat then
-                        timingDiagnostic("retreat requested", attack, {
-                            Direction = dashReason, Position = position,
-                            Impact = attack.StartTrail, Distance = distance })
-                    end
-                    if predictiveReason then
-                        controller.Stats.predictiveDodgeRequests += 1
-                        timingDiagnostic("predictive dodge requested", attack, {
-                            Reason = predictiveReason, Position = position,
-                            Impact = attack.StartTrail, Distance = distance })
-                        print("Auto dodge BEFORE HIT", attack.Name, "because", predictiveReason)
-                    end
-                    log("dash requested", character.Name, attack.Name, dashReason, "distance", distance)
-                    continue
+        local function respond(proposal)
+            if not controller.Running or not controller.Enabled or controller.Pending[binding]~=attack
+                or not root.Parent or cancelledCast(attack) then return false end
+            if attack.Dash or (predictiveReason and position>=dodgeTrigger and position<=dodgeDeadline) then
+                local dashFailure
+                if controller.AutoDashEnabled==false then dashFailure="automatic dash paused"
+                elseif now-controller.LastDash<config.MinDashGap then dashFailure="dash overlap"
+                elseif config.DryRun then
+                    controller.Pending[binding]=nil;controller.HandledCasts[track]=castToken
+                    controller.LastDash=now;controller.Stats.wouldDash+=1
+                    return true
                 else
-                    dashFailure = dashReason
+                    local responseAttack=attack
+                    if predictiveReason=="temporary retreat after 3 unresolved attacks" then
+                        responseAttack=table.clone(attack);responseAttack.Retreat=true;responseAttack.SideDodge=false
+                    end
+                    local ok,dashed,dashReason=pcall(dashAway,responseAttack,myRoot)
+                    if not ok then pauseAutomaticDash(dashed);dashFailure="automatic dash fault"
+                    elseif dashed then
+                        if proposal then proposal.Committed=true end
+                        controller.Pending[binding]=nil;controller.HandledCasts[track]=castToken
+                        if predictiveReason then controller.Stats.predictiveDodgeRequests+=1 end
+                        timingDiagnostic("coordinated dodge requested",attack,{Reason=predictiveReason,
+                            Direction=dashReason,Distance=distance,ContactIn=attack.TimeToImpact})
+                        return true
+                    else dashFailure=dashReason end
                 end
+                attack.LastDodgeReason=dashFailure
+                if attack.Dash then attack.LastBlockReason=dashFailure;return false end
             end
-            attack.LastDodgeReason = dashFailure
-            if attack.Dash then
-                attack.LastBlockReason = dashFailure
-                continue
+            if attack.AdaptiveFallbackOnly or position<parryTrigger or position>parryDeadline then return false end
+            attack.Predictive=false
+            attack.TriggerPosition,attack.Deadline,attack.LeadSeconds=parryTrigger,parryDeadline,parryLead
+            if now-controller.LastParry<config.MinParryGap then
+                attack.LastBlockReason="parry send gap";return false
             end
-        end
-        if attack.AdaptiveFallbackOnly or position < parryTrigger or position > parryDeadline then
-            continue
-        end
-        attack.Predictive = false
-        attack.TriggerPosition, attack.Deadline, attack.LeadSeconds = parryTrigger, parryDeadline, parryLead
-        if now - controller.LastParry < config.MinParryGap then
-            -- Keep this attack queued until its deadline instead of dropping
-            -- a valid window because the previous send was a few frames ago.
-            attack.LastBlockReason = "parry send gap"
-            continue
-        end
-        local ready, reason = canParry()
-        if not ready then
-            attack.LastBlockReason = reason
-            continue
-        end
-        attack.LastBlockReason = nil
-
-        controller.Pending[binding] = nil
-        controller.LastParry = now
-        if config.DryRun then
-            controller.HandledCasts[track] = castToken
-            controller.Stats.wouldParry += 1
-            log("would parry", character.Name, "distance", math.floor(distance), "animation", attack.Id, "time", position)
-            continue
-        end
-        local success, err = pcall(function()
-            blockRemote:FireServer()
-        end)
-        if success then
-            controller.HandledCasts[track] = castToken
-            controller.Stats.blockSends += 1
-            if attack.Component then
-                controller.Stats.componentBlockSends += 1
-            elseif attack.Gun then
-                controller.Stats.gunBlockSends += 1
+            if attack.NextSend and now<attack.NextSend then return false end
+            local ready,reason=canParry()
+            if not ready then attack.LastBlockReason=reason;return false end
+            attack.LastBlockReason=nil
+            if config.DryRun then
+                controller.Pending[binding]=nil;controller.HandledCasts[track]=castToken
+                controller.LastParry=now;controller.Stats.wouldParry+=1
+                return true
             end
-            recordAttempt(attack, distance, position)
-            log("block sent", character.Name, "distance", math.floor(distance), "animation", attack.Id, "time", position)
-        else
-            warn("Auto parry Block remote failed:", err)
+            local success,err=pcall(function()blockRemote:FireServer()end)
+            if not success then
+                attack.NextSend=now+0.025;attack.LastBlockReason="block send failed"
+                timingDiagnostic("block send failed",attack,{Reason=tostring(err)})
+                return false
+            end
+            if proposal then proposal.Committed=true end
+            controller.Pending[binding]=nil;controller.HandledCasts[track]=castToken
+            controller.LastParry=now;controller.Stats.blockSends+=1
+            if attack.Component then controller.Stats.componentBlockSends+=1
+            elseif attack.Gun then controller.Stats.gunBlockSends+=1 end
+            recordAttempt(attack,distance,position)
+            return true
         end
+        local eta=attack.TimeToImpact or math.max(0,(attack.StartTrail-position)/speed)
+        if attack.RetreatOnCue then eta=0 end
+        if controller.ResponseArbiter then
+            controller.ResponseArbiter:Offer({Key=attack,Source=attack.Dash and "dodge" or "melee",
+                Name=attack.Name,ContactAt=now+eta,
+                DeadlineAt=now+math.max(0,(deadline-position)/speed),Execute=respond})
+        else respond()end
     end
+    flushResponses()
 end
 
 -- END PARRY STEP
@@ -4300,8 +4567,8 @@ table.insert(controller.Connections, RunService.PreSimulation:Connect(function(d
     end
 end))
 table.insert(controller.Connections, UserInputService.InputBegan:Connect(function(input, processed)
-    if not processed and input.KeyCode ~= config.ToggleKey then
-        controller.LastInputAt = os.clock()
+    if not processed and controller.IsManualParryInput and controller.IsManualParryInput(input) then
+        controller.LastInputAt=os.clock()
     end
     if suiteSettings or processed or input.KeyCode ~= config.ToggleKey then
         return
@@ -8144,6 +8411,8 @@ local settings=factory.New({
 settings:Load()
 global.__PotassiumSuiteSettings=settings
 local suite={Build="specter-suite-v1",Running=true,Settings=settings,Connections={},Controllers={},Errors={}}
+suite.Version=global.__GHUBVersion or "v1"
+suite.Build="ghub-"..suite.Version
 suite.Cursor=newMenuCursor(UserInputService,Enum.MouseBehavior.Default,function()
     return UserInputService:IsMouseButtonPressed(Enum.UserInputType.MouseButton2)
 end)
@@ -8209,7 +8478,7 @@ if not ok then
     warn("Specter UI failed to load; controllers remain active:",library)
 else
     suite.Library=library
-    local window=library:New({Name="GHUB",SizeX=850,SizeY=570,
+    local window=library:New({Name="GHUB "..suite.Version,SizeX=850,SizeY=570,
         Accent=Color3.fromRGB(90,185,235),Outline={Color3.fromRGB(70,150,210),Color3.fromRGB(115,85,200)}})
     local pages,sections,controls,binds={},{},{},{}
     suite.Controls,suite.BindControls,suite.Pages=controls,binds,pages
