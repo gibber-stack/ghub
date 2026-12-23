@@ -1,8 +1,8 @@
--- GHUB: v1.1 unified Specter controls and saved preferences.
+-- GHUB: v1.2 unified Specter controls and saved preferences.
 if game.GameId~=4127666953 then return end
 if not game:IsLoaded() then game.Loaded:Wait() end
 local hubGlobal=getgenv()
-hubGlobal.__GHUBVersion="v1.1"
+hubGlobal.__GHUBVersion="v1.2"
 local hubJob=tostring(game.JobId)
 if hubGlobal.__GibberHubStarting==hubJob then return end
 hubGlobal.__GibberHubStarting=hubJob
@@ -238,8 +238,8 @@ end
 return {New=newStore,Definitions=definitions}
 ]=]
 modules[ [=[potassium_auto_parry.lua]=] ] = [=[-- Potassium auto parry and adaptive dash for players, NPCs, and bosses.
--- GHUB AP v1.1
-local AP_VERSION="v1.1"
+-- GHUB AP v1.2
+local AP_VERSION="v1.2"
 -- Starts enabled; F3 toggles combat input. Re-executing replaces the previous copy.
 if game.GameId ~= 4127666953 then return end
 
@@ -988,6 +988,46 @@ controller.Stats.temariRedirects = 0
 controller.Stats.temariParryEvents = 0
 controller.Stats.temariErrors = 0
 controller.Stats.temariRetries = 0
+
+-- BEGIN NATIVE SETTINGS CACHE
+local function ensureNativeSettings(folder,loader)
+    if not folder then return false,"native helper folder unavailable"end
+    local ok,shared=pcall(loader,folder)
+    if not ok or type(shared)~="table"then return false,"native helper table unavailable"end
+    local current=rawget(shared,"GetSetting")
+    if type(current)=="function"then return true,shared end
+    -- SharedFunctions.__index caches {} when a nested require fails while
+    -- the game is loading. Load the real child directly and validate it;
+    -- never replace a valid function or install a fabricated fallback.
+    local module=folder:FindFirstChild("GetSetting")
+    if not module then return false,"native bind reader unavailable"end
+    local loaded,value=pcall(loader,module)
+    if not loaded or type(value)~="function"then return false,"native bind reader not ready"end
+    if type(rawget(shared,"GetSetting"))~="function"then rawset(shared,"GetSetting",value)end
+    return true,shared
+end
+-- END NATIVE SETTINGS CACHE
+
+
+function controller:RepairNativeSettings()
+    local folder=ReplicatedStorage:FindFirstChild("SharedFunctions")
+    local ok,shared=ensureNativeSettings(folder,require)
+    self.NativeSettingsReady=ok
+    self.NativeSettingsError=not ok and shared or nil
+    return ok
+end
+controller:RepairNativeSettings()
+local nativeSettingsElapsed=0
+table.insert(controller.Connections,RunService.Heartbeat:Connect(function(dt)
+    nativeSettingsElapsed+=dt
+    if nativeSettingsElapsed<1 or controller.NativeSettingsBusy then return end
+    nativeSettingsElapsed=0
+    controller.NativeSettingsBusy=true
+    task.spawn(function()
+        if controller.Running then pcall(controller.RepairNativeSettings,controller)end
+        controller.NativeSettingsBusy=false
+    end)
+end))
 
 -- BEGIN MOVEMENT HELPERS
 local function prepareMovementHelpers(folder, loader)
@@ -8362,6 +8402,67 @@ if type(writefile)=="function" then pcall(writefile,cache,source) end
 return compiled()
 ]==]
 local function startHub()
+-- BEGIN NATIVE SETTINGS CACHE
+local function ensureNativeSettings(folder,loader)
+    if not folder then return false,"native helper folder unavailable"end
+    local ok,shared=pcall(loader,folder)
+    if not ok or type(shared)~="table"then return false,"native helper table unavailable"end
+    local current=rawget(shared,"GetSetting")
+    if type(current)=="function"then return true,shared end
+    -- SharedFunctions.__index caches {} when a nested require fails while
+    -- the game is loading. Load the real child directly and validate it;
+    -- never replace a valid function or install a fabricated fallback.
+    local module=folder:FindFirstChild("GetSetting")
+    if not module then return false,"native bind reader unavailable"end
+    local loaded,value=pcall(loader,module)
+    if not loaded or type(value)~="function"then return false,"native bind reader not ready"end
+    if type(rawget(shared,"GetSetting"))~="function"then rawset(shared,"GetSetting",value)end
+    return true,shared
+end
+-- END NATIVE SETTINGS CACHE
+
+-- Wait for the game's own control initialization before requiring its client
+-- modules from an auto-execute or teleport thread.
+-- BEGIN NATIVE SESSION READY
+local function nativeSessionReady(player,character,module,loadedModules,loader)
+    if not player or not module then return false end
+    local seen=false
+    for _,loaded in ipairs(loadedModules)do if loaded==module then seen=true;break end end
+    if not seen then return false end
+    local ok,controls=pcall(loader,module)
+    if not ok or type(controls)~="table"or controls.initialized~=true or controls.player~=player then return false end
+    if not character then return controls.character==nil end
+    return controls.character==character and controls.humanoid~=nil and controls.movement~=nil
+end
+-- END NATIVE SESSION READY
+local readyPlayers=game:GetService("Players")
+local readyStorage=game:GetService("ReplicatedStorage")
+local readyStarted=os.clock()
+repeat
+    if tostring(game.JobId)~=hubJob then return end
+    local player=readyPlayers.LocalPlayer
+    local assets=readyStorage:FindFirstChild("Assets")
+    local misc=assets and assets:FindFirstChild("Misc")
+    local folder=misc and misc:FindFirstChild("PlayerScriptsAutoLoad")
+    local module=folder and folder:FindFirstChild("PlayerControls")
+    local ready=false
+    if player and type(getloadedmodules)=="function"then
+        local ok,loaded=pcall(getloadedmodules)
+        ready=ok and nativeSessionReady(player,player.Character,module,loaded,require)
+    elseif player and game:IsLoaded()then
+        -- Executors without module inventory get a conservative hierarchy-only
+        -- gate and never require PlayerControls simply to test readiness.
+        local c=player.Character
+        ready=c and c:FindFirstChild("Humanoid") and c:FindFirstChild("HumanoidRootPart")
+            and c:FindFirstChild("States") and c:FindFirstChild("Loaded") and os.clock()-readyStarted>=3
+    end
+    if ready then
+        local ok=ensureNativeSettings(readyStorage:FindFirstChild("SharedFunctions"),require)
+        if ok then break end
+    end
+    task.wait(0.1)
+until false
+
 local global=getgenv()
 local previous=global.__PotassiumSpecterSuite
 if previous and previous.Stop then
