@@ -247,8 +247,9 @@ local config = {
     RangedWatchDistance = 200, -- Discovery cap; never a blanket parry trigger radius.
     RangedContactMargin = 2.5, -- Player contact allowance added to native projectile size.
     WatchDistance = 35,       -- Ignore attack cues that start farther away (studs).
-    ParryDistance = 17,       -- Maximum attacker root distance when parrying.
-    ApproachWatchDistance = 100, -- Dashing Draw and Surface Slash startup tracking only.
+    ParryDistance = 17,       -- Contact reach; approaching skills also account for travel during ping lead.
+    ApproachWatchDistance = 100, -- Movement-component startup tracking only.
+    ApproachPredictionMax = 0.25, -- Bound travel prediction even during a latency spike.
     GunDistance = 16,         -- Parry lead for an observed gun impact limit around 14.4 studs.
     GunImpactPosition = 0.40, -- Both shoot animations were at 0.401 when damage arrived.
     GunFacingDot = -0.2,     -- Broad front arc; -1 disables the facing check.
@@ -445,6 +446,9 @@ local function getNpcTimingWindow(tempo, impact, speed, latency, jitter, extra, 
 end
 
 local function confirmedTiming(old, attempt)
+    -- Lunge contact depends on distance as well as animation phase. Do not
+    -- teach its travel delay back into a fixed startup calibration.
+    if attempt.Approach then return nil end
     if not attempt.OnTime or type(attempt.TargetPosition) ~= "number" then return nil end
     -- Validate the scheduled phase, not its later execution frame. Learning
     -- frame overshoot as the target moves every subsequent request later.
@@ -585,8 +589,10 @@ local function perilousCueMatches(cue, started, token, now)
         and (cue.Token == nil or cue.Token == token)
 end
 
+local movementComponents = {}
 local function isApproachMove(name, learnedApproach)
-    return name == "Dashing Draw" or name == "Surface Slash" or learnedApproach == true
+    return movementComponents[name] == true or name == "Dashing Draw"
+        or name == "Surface Slash" or learnedApproach == true
 end
 
 local function getMoveRanges(name, learnedRange, learnedApproach)
@@ -959,6 +965,25 @@ local componentStart = {
     ["360° Slash"] = 0.367,
     ["Cleave"] = 0.250,
 }
+-- BEGIN COMPONENT MOVEMENT DATA
+local componentGeometry = {}
+do
+    local info = ReplicatedStorage:FindFirstChild("Info")
+    local module = info and info:FindFirstChild("Components")
+    local ok, definitions = false, nil
+    if module then ok, definitions = pcall(require, module) end
+    if ok and type(definitions) == "table" then
+        for name, definition in pairs(definitions) do
+            if type(definition) == "table" and typeof(definition.Hitbox) == "Vector3" then
+                componentGeometry[name] = definition.Hitbox
+                movementComponents[name] = definition.Movement == true
+            end
+        end
+    end
+end
+
+-- END COMPONENT MOVEMENT DATA
+
 -- These assets have no hit marker. Times are observed track positions when
 -- nearby damage or a parry registered; the controller applies ping lead below.
 local observedAttackTime = {
@@ -1106,6 +1131,8 @@ local function mapSkill(animation)
     local groupName = group.Name
     local name = animation.Name
     local isSkillAsset = groupName == "Skills"
+    local markerComponent = (groupName == "StyleAnimOverrides" or isSkillAsset)
+        and (componentStart[name] ~= nil or movementComponents[name] == true)
     local primaryId = animation.AnimationId:match("%d+")
     local retreat = retreatResponse(name, groupName)
     local startTime = isSkillAsset and (componentStart[name] or observedAttackTime[name]) or nil
@@ -1137,11 +1164,13 @@ local function mapSkill(animation)
         names._count += 1
         names._unique = names._count == 1 and name or nil
     end
-    if startTime ~= nil and id==primaryId then
+    if (startTime ~= nil or markerComponent) and id==primaryId then
         if not componentById[id] then
             controller.Stats.mappedSkills += 1
         end
-        componentById[id] = retreat or { Name = name, StartTrail = startTime }
+        -- A style variant must use its own markers, never the base clip's time.
+        componentById[id] = retreat or { Name = name, StartTrail = startTime,
+            MarkerComponent = markerComponent }
     elseif isGun then
         if not gunShootIds[id] then
             controller.Stats.mappedGuns += 1
@@ -1898,11 +1927,16 @@ syncPendingLearning = function(entry)
                 attack.Retreat=not attack.SideDodge and mapped and mapped.Retreat==true or false
                 attack.RetreatOnCue=mapped and mapped.RetreatOnCue==true or false
                 attack.Approach=isApproachMove(entry.Name,entry.Approach)
+                attack.MarkerComponent=mapped and mapped.MarkerComponent==true or false
                 local _,range=getMoveRanges(entry.Name,
                     knownDash and knownDash.Range or (entry.Active and entry.Range),entry.Approach)
                 if attack.Retreat then range=math.max(range,mapped.Range or config.ParryDistance) end
                 attack.MaxDistance=range
-                local window=attack.Approach and requestApproachWindow(entry.Id)
+                local window=(attack.Approach or attack.MarkerComponent) and requestApproachWindow(entry.Id)
+                if window and window.Start then attack.StartTrail=window.Start
+                elseif attack.MarkerComponent then
+                    attack.StartTrail=mapped.StartTrail or (entry.Active and entry.Impact or nil)
+                end
                 attack.EndTrail=window and window.End or (attack.Approach and entry.ApproachContactEnd or nil)
                 if attack.StartTrail~=oldImpact or attack.MaxDistance~=oldRange
                     or attack.Dash~=oldDash or attack.Approach~=oldApproach or attack.EndTrail~=oldEnd then
@@ -2035,7 +2069,7 @@ local function watchAnimator(animator)
             return
         end
         local approach = isApproachMove(component.Name, learned and learned.Approach)
-        local approachWindow = approach and requestApproachWindow(id)
+        local approachWindow = (approach or component.MarkerComponent) and requestApproachWindow(id)
         controller.Stats.componentCues += 1
         if learnedActive then
             controller.Stats.learnedCues += 1
@@ -2047,8 +2081,10 @@ local function watchAnimator(animator)
             LearnKey = key,
             PlayToken = playToken,
             Name = component.Name,
-            StartTrail = component.StartTrail,
+            StartTrail = approachWindow and approachWindow.Start or component.StartTrail
+                or (learnedActive and learned.Impact or nil),
             Approach = approach,
+            MarkerComponent = component.MarkerComponent == true,
             EndTrail = approachWindow and approachWindow.End
                 or (approach and learned and learned.ApproachContactEnd or nil),
             FirstSeen = os.clock(),
@@ -2516,20 +2552,6 @@ local function predictiveDodgeReason(now, position, speed, parryDeadline, attack
 end
 -- END PREDICTIVE DODGE
 
-local componentGeometry = {}
-do
-    local info = ReplicatedStorage:FindFirstChild("Info")
-    local module = info and info:FindFirstChild("Components")
-    local ok, definitions = false, nil
-    if module then ok, definitions = pcall(require, module) end
-    if ok and type(definitions) == "table" then
-        for name, definition in pairs(definitions) do
-            if type(definition) == "table" and typeof(definition.Hitbox) == "Vector3" then
-                componentGeometry[name] = definition.Hitbox
-            end
-        end
-    end
-end
 local threatRay = RaycastParams.new()
 threatRay.FilterType = Enum.RaycastFilterType.Exclude
 threatRay.FilterDescendantsInstances = { live }
@@ -2557,6 +2579,58 @@ local function projectedThreat(offset, velocity, forward, horizon, reach, halfWi
     local side = Vector3.new(-facing.Z, 0, facing.X)
     if math.abs(flat:Dot(side)) > halfWidth then return false, "wide of target" end
     return true
+end
+
+-- Intersect the actual active animation window with the approaching hitbox.
+-- Unlike an endpoint-only check this also catches a fast lunge that would
+-- cross the player and pass beyond them within one network lead interval.
+local function approachThreat(attack, myRoot, position, speed, reach)
+    local root=attack.Root
+    local offset=myRoot.Position-root.Position
+    local velocity=(myRoot.AssemblyLinearVelocity or Vector3.zero)
+        -(root.AssemblyLinearVelocity or Vector3.zero)
+    local horizon=math.min(attack.LeadSeconds or 0,config.ApproachPredictionMax or 0.25)
+    local first=math.max(0,(attack.StartTrail-position)/speed)
+    local last=math.min(horizon,((attack.EndTrail or attack.StartTrail)-position)/speed)
+    if first>last then return false,"outside active approach window" end
+    -- Reject discontinuities rather than extrapolating a teleport or fling.
+    if velocity.Magnitude>240 then return false,"unstable approach velocity" end
+    local flat=Vector3.new(offset.X,0,offset.Z)
+    local travel=Vector3.new(velocity.X,0,velocity.Z)
+    if flat:Dot(travel)>0 and flat.Magnitude>reach then return false,"moving away" end
+    local aa=travel:Dot(travel)
+    local bb=flat:Dot(travel)
+    local cc=flat:Dot(flat)-reach*reach
+    if aa<0.0001 then
+        if cc>0 then return false,"range" end
+    else
+        local discriminant=bb*bb-aa*cc
+        if discriminant<0 then return false,"trajectory misses" end
+        local span=math.sqrt(discriminant)
+        first=math.max(first,(-bb-span)/aa)
+        last=math.min(last,(-bb+span)/aa)
+    end
+    local facing=Vector3.new(root.CFrame.LookVector.X,0,root.CFrame.LookVector.Z)
+    if facing.Magnitude<0.01 then return false,"direction" end
+    facing=facing.Unit
+    local side=Vector3.new(-facing.Z,0,facing.X)
+    local known=componentGeometry and componentGeometry[attack.Name]
+    local width=known and known.X/2+2 or reach
+    local height=known and known.Y/2+2 or reach
+    local function slab(at,rate,minimum,maximum)
+        if math.abs(rate)<0.0001 then return at>=minimum and at<=maximum end
+        local enter,leave=(minimum-at)/rate,(maximum-at)/rate
+        if enter>leave then enter,leave=leave,enter end
+        first,last=math.max(first,enter),math.min(last,leave)
+        return first<=last
+    end
+    if first>last or not slab(offset.Y,velocity.Y,-height,height)
+        or not slab(flat:Dot(side),travel:Dot(side),-width,width)
+        or not slab(flat:Dot(facing),travel:Dot(facing),-2.5,reach) then
+        return false,"trajectory misses"
+    end
+    if workspace:Raycast(root.Position,offset,threatRay) then return false,"wall" end
+    return true,nil,first
 end
 
 local function cancelEnemyCasts(character, reason, confirmed)
@@ -2591,6 +2665,9 @@ local function cancelledCast(attack)
 end
 
 local function threatensPlayer(attack, myRoot, position, speed, maxDistance)
+    if attack.Approach and not attack.Dash then
+        return approachThreat(attack,myRoot,position,speed,maxDistance)
+    end
     if not config.FilterAirSwings then return true end
     local root = attack.Root
     local melee = attack.Melee or not attack.Component and not attack.Gun
@@ -2716,6 +2793,12 @@ local function recordAttempt(attack, distance, position)
     local attempts = controller.Attempts
     local now = os.clock()
     local speed = attack.Track.Speed
+    local onTime=position-attack.TriggerPosition<=speed*0.025
+    if attack.Approach then
+        local margin=math.clamp(controller.PingJitterSeconds or 0,0,config.MaxJitterMarginMs/1000)
+        onTime=attack.TimeToImpact~=nil
+            and attack.TimeToImpact>=math.max(0,controller.PingSeconds*0.5+margin-0.015)
+    end
     table.insert(attempts, {
         At = now,
         Kind = attack.Gun and "gun" or (attack.Component and "skill" or "swing"),
@@ -2726,12 +2809,13 @@ local function recordAttempt(attack, distance, position)
         Character = localPlayer.Character,
         EnemyCharacter = attack.Character,
         Impact = attack.StartTrail,
+        Approach = attack.Approach == true,
         Speed = speed,
         TimingSpeed = attack.TimingSpeed,
         Ping = controller.PingSeconds,
         Jitter = controller.PingJitterSeconds,
         ExpectedAt = now + math.max(0, attack.TimeToImpact or (attack.StartTrail - position) / speed),
-        OnTime = position - attack.TriggerPosition <= speed * 0.025,
+        OnTime = onTime,
         Enemy = attack.Character.Name,
         MoveName = attack.Name,
         Distance = math.floor(distance * 10) / 10,
@@ -2741,6 +2825,7 @@ local function recordAttempt(attack, distance, position)
     })
     timingDiagnostic("block sent", attack, { Position = position,
         Impact = attack.StartTrail, Speed = speed,
+        Approach = attack.Approach == true, ContactIn = attack.TimeToImpact,
         PingMs = controller.PingSeconds * 1000,
         LeadMs = attack.LeadSeconds * 1000, Distance = distance,
         TargetPosition = attack.TriggerPosition, FrameOvershoot = position - attack.TriggerPosition,
@@ -3972,9 +4057,15 @@ local function step()
         if attack.SideDodge or attack.Name=="Charged Strike" or attack.Name=="Charged Stike" then
             attack.SideDodge,attack.Dash,attack.Retreat=true,true,false
         end
-        local approachWindow = attack.Approach and controller.ApproachWindows[attack.Id]
+        local approachWindow = (attack.Approach or attack.MarkerComponent) and controller.ApproachWindows[attack.Id]
         if approachWindow and approachWindow.End then
             attack.StartTrail, attack.EndTrail = approachWindow.Start, approachWindow.End
+        end
+        if not attack.StartTrail then
+            if approachWindow and approachWindow.Loading and now-attack.FirstSeen<2 then continue end
+            controller.Pending[binding]=nil
+            skip(attack,"no verified trail markers")
+            continue
         end
         local leadMs = attack.Dash and config.DashExtraLeadMs or config.ExtraLeadMs
         local extra = leadMs / 1000
@@ -3985,7 +4076,7 @@ local function step()
         end
         local calibration = learned and learned.Timing
         local npcTempo=attack.NpcMelee and learned and resolveNpcTempo(learned.NpcTempo,position,speed)
-        if not attack.Dash and calibration
+        if not attack.Dash and not attack.Approach and calibration
             and calibration.Samples >= config.TimingCalibrationSamples then
             local shift=npcTempo and npcPhaseDuration(npcTempo,calibration.Anchor,attack.StartTrail)
                 or (attack.StartTrail-calibration.Anchor)/speed
@@ -4060,10 +4151,10 @@ local function step()
         local distance = (root.Position - myRoot.Position).Magnitude
         local maxDistance = attack.Gun and config.GunDistance
             or attack.MaxDistance or config.ParryDistance
-        if distance > maxDistance then
+        if distance > maxDistance and not (attack.Approach and not attack.Dash) then
             continue
         end
-        local threatens, threatReason = threatensPlayer(attack, myRoot, position, speed, maxDistance)
+        local threatens, threatReason, contact = threatensPlayer(attack, myRoot, position, speed, maxDistance)
         if not threatens then
             if not attack.AirSwingCounted then
                 attack.AirSwingCounted = true
@@ -4072,6 +4163,7 @@ local function step()
             attack.LastBlockReason = "air swing: " .. threatReason
             continue
         end
+        if contact then attack.TimeToImpact=contact end
         if attack.Gun and distance > 0 then
             local direction = (myRoot.Position - root.Position).Unit
             if root.CFrame.LookVector:Dot(direction) < config.GunFacingDot then
